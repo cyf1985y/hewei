@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Spike:Supabase Realtime 驗證</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #fffbeb; color: #1c1917; }
+  h1 { font-size: 1.2rem; }
+  .card { background: #fff; border: 1px solid #e7e5e4; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  input { width: 100%; font-size: 1rem; padding: 10px; margin: 4px 0 10px; border: 1px solid #d6d3d1; border-radius: 8px; }
+  button { font-size: 1.1rem; padding: 14px 20px; border-radius: 10px; border: none; background: #b45309; color: #fff; margin-right: 8px; }
+  button:disabled { background: #d6d3d1; }
+  #status { font-weight: bold; padding: 8px 0; }
+  .ok { color: #15803d; } .err { color: #b91c1c; }
+  .step { color: #78716c; font-size: .9rem; margin-bottom: 8px; }
+  #orders div { padding: 10px; border-bottom: 1px solid #f5f5f4; font-size: 1.05rem; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 99px; font-size: .85rem; color: #fff; }
+  .live { background: #15803d; } .dead { background: #b91c1c; }
+</style>
+</head>
+<body>
+<h1>⚡ M0 Spike:Supabase Realtime</h1>
+<div class="step">驗證方式:開兩個分頁(A、B),兩邊都登入後,在 A 按「建立測試訂單」,B 應在一秒內出現該筆訂單。</div>
+
+<div class="card">
+  <div class="step">步驟 1:填 Supabase 專案資訊(存在瀏覽器 localStorage,不會外傳)</div>
+  <input id="url" placeholder="Supabase URL(https://xxx.supabase.co)" />
+  <input id="key" placeholder="anon key" />
+  <input id="email" placeholder="共用帳號 email" />
+  <input id="password" type="password" placeholder="密碼" />
+  <button id="btnConnect">連線 + 登入 + 訂閱</button>
+  <div id="status"></div>
+</div>
+
+<div class="card">
+  <div class="step">步驟 2:建單(另一個分頁應即時看到)</div>
+  <button id="btnCreate" disabled>➕ 建立測試訂單</button>
+  <span id="rtBadge" class="badge dead">未訂閱</span>
+</div>
+
+<div class="card">
+  <div class="step">即時收到的訂單(realtime INSERT 事件)</div>
+  <div id="orders"></div>
+</div>
+
+<script type="module">
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+
+const $ = (id) => document.getElementById(id);
+const setStatus = (msg, cls) => { $('status').textContent = msg; $('status').className = cls || ''; };
+
+// 記住上次輸入
+for (const f of ['url', 'key', 'email']) $(f).value = localStorage.getItem('spike_' + f) || '';
+
+let supabase = null, storeId = null;
+
+$('btnConnect').addEventListener('click', async () => {
+  try {
+    const url = $('url').value.trim(), key = $('key').value.trim();
+    if (!url || !key) { setStatus('請填 URL 與 anon key', 'err'); return; }
+    for (const f of ['url', 'key', 'email']) localStorage.setItem('spike_' + f, $(f).value.trim());
+
+    supabase = createClient(url, key);
+    setStatus('登入中…');
+    const { error: authErr } = await supabase.auth.signInWithPassword({
+      email: $('email').value.trim(),
+      password: $('password').value,
+    });
+    if (authErr) { setStatus('登入失敗:' + authErr.message, 'err'); return; }
+
+    const { data: stores, error: storeErr } = await supabase.from('stores').select('id, name').limit(1);
+    if (storeErr) { setStatus('讀取店家失敗:' + storeErr.message, 'err'); return; }
+    if (!stores.length) { setStatus('沒有店家資料,請先跑 supabase/seed.sql', 'err'); return; }
+    storeId = stores[0].id;
+
+    supabase
+      .channel('orders-spike')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, (payload) => {
+        const o = payload.new;
+        const div = document.createElement('div');
+        div.textContent = `#${String(o.order_number).padStart(3, '0')}  $${o.total}  ${new Date(o.created_at).toLocaleTimeString('zh-TW')}  (${o.device_id})`;
+        $('orders').prepend(div);
+      })
+      .subscribe((state) => {
+        const live = state === 'SUBSCRIBED';
+        $('rtBadge').textContent = live ? '● 已訂閱' : state;
+        $('rtBadge').className = 'badge ' + (live ? 'live' : 'dead');
+      });
+
+    $('btnCreate').disabled = false;
+    setStatus(`✅ 已登入,店家:${stores[0].name}。請開第二個分頁做同樣步驟,然後任一邊建單。`, 'ok');
+  } catch (e) {
+    setStatus('❌ ' + e.message, 'err');
+  }
+});
+
+$('btnCreate').addEventListener('click', async () => {
+  const { data, error } = await supabase.rpc('create_order', {
+    p_id: crypto.randomUUID(),
+    p_store_id: storeId,
+    p_total: 90,
+    p_note: 'realtime spike 測試單',
+    p_device_id: 'spike-' + (sessionStorage.tabId ??= Math.random().toString(36).slice(2, 6)),
+    p_created_at: new Date().toISOString(),
+    p_items: [{ item_name: '雞排', unit_price: 90, qty: 1, selected_options: [] }],
+  });
+  if (error) { setStatus('建單失敗:' + error.message, 'err'); return; }
+  setStatus(`已建單,server 配發單號 #${data}。看另一個分頁有沒有即時出現。`, 'ok');
+});
+</script>
+</body>
+</html>

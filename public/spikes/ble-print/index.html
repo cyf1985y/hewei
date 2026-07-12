@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Spike:BLE 熱感列印驗證</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #fffbeb; color: #1c1917; }
+  h1 { font-size: 1.2rem; }
+  .card { background: #fff; border: 1px solid #e7e5e4; border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  button { font-size: 1.1rem; padding: 14px 20px; border-radius: 10px; border: none; background: #b45309; color: #fff; margin: 4px 4px 4px 0; }
+  button:disabled { background: #d6d3d1; }
+  button.secondary { background: #57534e; }
+  textarea { width: 100%; height: 200px; font-family: monospace; font-size: 12px; margin-top: 8px; }
+  select, label { font-size: 1rem; }
+  #status { font-weight: bold; padding: 8px 0; }
+  .ok { color: #15803d; } .err { color: #b91c1c; }
+  .step { color: #78716c; font-size: .9rem; }
+</style>
+</head>
+<body>
+<h1>🖨️ M0 Spike:Web Bluetooth 熱感列印</h1>
+
+<div class="card">
+  <div class="step">步驟 1:確認環境(需 Android + Chrome,HTTPS)</div>
+  <div id="env"></div>
+</div>
+
+<div class="card">
+  <div class="step">步驟 2:掃描印表機 GATT service/characteristic,把報告複製貼回給開發者</div>
+  <button id="btnScan">🔍 連線並掃描印表機</button>
+  <button id="btnCopy" class="secondary" disabled>📋 複製報告</button>
+  <div id="status"></div>
+  <textarea id="report" readonly placeholder="掃描結果會出現在這裡"></textarea>
+</div>
+
+<div class="card">
+  <div class="step">步驟 3:測試列印(含中文、粗體、切紙)。若亂碼請切換編碼再試</div>
+  <label>寫入目標:<select id="charSelect"><option value="">(掃描後自動選擇)</option></select></label><br /><br />
+  <label>中文編碼:
+    <select id="encSelect">
+      <option value="gbk" selected>GBK / GB18030(Xprinter 預設)</option>
+      <option value="big5">Big5</option>
+    </select>
+  </label><br /><br />
+  <button id="btnPrint" disabled>🖨️ 印測試收據</button>
+</div>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const statusEl = $('status');
+function setStatus(msg, cls) { statusEl.textContent = msg; statusEl.className = cls || ''; }
+
+// ---------- 環境檢查 ----------
+(function checkEnv() {
+  const lines = [];
+  lines.push('瀏覽器支援 Web Bluetooth:' + (navigator.bluetooth ? '✅ 是' : '❌ 否(請用 Android Chrome)'));
+  lines.push('安全環境(HTTPS/localhost):' + (window.isSecureContext ? '✅ 是' : '❌ 否(BLE 無法使用)'));
+  $('env').innerHTML = lines.map(l => '<div>' + l + '</div>').join('');
+})();
+
+// ---------- 常見熱感印表機 BLE service(requestDevice 需列入 optionalServices 才能存取)----------
+const KNOWN_SERVICES = [
+  0x18f0,                                     // 通用印表機序列服務
+  0xff00, 0xffe0, 0xffe5, 0xfee7, 0xfff0,     // 常見中國廠商自訂服務
+  '49535343-fe7d-4ae5-8fa9-9fafd205e455',     // ISSC / Microchip 透傳
+  'e7810a71-73ae-499d-8c15-faa9aef0c3f2',     // 常見透傳
+  '0000ff00-0000-1000-8000-00805f9b34fb',
+];
+
+let device = null, server = null;
+let writableChars = []; // { char, label }
+
+// ---------- 掃描 ----------
+$('btnScan').addEventListener('click', async () => {
+  const report = [];
+  try {
+    setStatus('選擇裝置中…');
+    device = await navigator.bluetooth.requestDevice({
+      acceptAllDevices: true,
+      optionalServices: KNOWN_SERVICES,
+    });
+    report.push('=== BLE 印表機 GATT 掃描報告 ===');
+    report.push('時間:' + new Date().toLocaleString('zh-TW'));
+    report.push('裝置名稱:' + (device.name || '(無名稱)'));
+    report.push('裝置 ID:' + device.id);
+    report.push('UserAgent:' + navigator.userAgent);
+    report.push('');
+
+    setStatus('連線 GATT 中…');
+    server = await device.gatt.connect();
+    setStatus('列舉 services…');
+    const services = await server.getPrimaryServices();
+    writableChars = [];
+    const sel = $('charSelect');
+    sel.innerHTML = '';
+
+    for (const svc of services) {
+      report.push('Service: ' + svc.uuid);
+      let chars = [];
+      try { chars = await svc.getCharacteristics(); }
+      catch (e) { report.push('  (無法列舉 characteristics: ' + e.message + ')'); }
+      for (const ch of chars) {
+        const p = ch.properties;
+        const props = ['read','write','writeWithoutResponse','notify','indicate','broadcast']
+          .filter(k => p[k]).join(', ');
+        report.push('  Characteristic: ' + ch.uuid + '  [' + props + ']');
+        if (p.write || p.writeWithoutResponse) {
+          const label = svc.uuid.slice(0, 8) + '… / ' + ch.uuid.slice(0, 8) + '…';
+          writableChars.push({ char: ch, label });
+          const opt = document.createElement('option');
+          opt.value = String(writableChars.length - 1);
+          opt.textContent = label + ' [' + props + ']';
+          sel.appendChild(opt);
+        }
+      }
+    }
+    report.push('');
+    report.push('可寫入 characteristic 數量:' + writableChars.length);
+    $('report').value = report.join('\n');
+    $('btnCopy').disabled = false;
+    $('btnPrint').disabled = writableChars.length === 0;
+    if (writableChars.length) sel.value = '0';
+    setStatus('✅ 掃描完成,共 ' + services.length + ' 個 service、' + writableChars.length + ' 個可寫入目標。請複製報告貼回。', 'ok');
+  } catch (e) {
+    report.push('錯誤:' + e.name + ' - ' + e.message);
+    $('report').value = report.join('\n');
+    setStatus('❌ ' + e.message, 'err');
+  }
+});
+
+$('btnCopy').addEventListener('click', async () => {
+  await navigator.clipboard.writeText($('report').value);
+  setStatus('已複製到剪貼簿', 'ok');
+});
+
+// ---------- 中文編碼:用 TextDecoder 反查建表(瀏覽器只能解碼不能編碼)----------
+const encoderCache = {};
+function buildEncoderTable(encoding) {
+  if (encoderCache[encoding]) return encoderCache[encoding];
+  const dec = new TextDecoder(encoding);
+  const map = new Map();
+  const buf = new Uint8Array(2);
+  for (let b1 = 0x81; b1 <= 0xfe; b1++) {
+    for (let b2 = 0x40; b2 <= 0xfe; b2++) {
+      if (b2 === 0x7f) continue;
+      buf[0] = b1; buf[1] = b2;
+      let s;
+      try { s = dec.decode(buf); } catch { continue; }
+      if (s.length === 1 && s !== '�' && !map.has(s)) map.set(s, [b1, b2]);
+    }
+  }
+  encoderCache[encoding] = map;
+  return map;
+}
+function encodeText(text, encoding) {
+  const table = buildEncoderTable(encoding);
+  const out = [];
+  for (const ch of text) {
+    const code = ch.codePointAt(0);
+    if (code < 0x80) { out.push(code); continue; }
+    const pair = table.get(ch);
+    if (pair) { out.push(pair[0], pair[1]); }
+    else { out.push(0x3f); } // '?' 代替無法編碼字元
+  }
+  return out;
+}
+
+// ---------- ESC/POS 測試收據 ----------
+function buildTestReceipt(encoding) {
+  const b = [];
+  const raw = (...bytes) => b.push(...bytes);
+  const text = (s) => b.push(...encodeText(s, encoding));
+  const line = (s) => { text(s); raw(0x0a); };
+
+  raw(0x1b, 0x40);             // ESC @ 初始化
+  raw(0x1c, 0x26);             // FS & 進入中文模式(多數機種預設即中文,保險起見)
+  raw(0x1b, 0x61, 0x01);       // 置中
+  raw(0x1d, 0x21, 0x11);       // 倍寬倍高
+  raw(0x1b, 0x45, 0x01);       // 粗體開
+  line('好吃雞排');
+  raw(0x1b, 0x45, 0x00);       // 粗體關
+  raw(0x1d, 0x21, 0x00);       // 恢復字級
+  raw(0x1b, 0x61, 0x00);       // 靠左
+  line('--------------------------------');
+  line('BLE 列印測試 (' + encoding.toUpperCase() + ')');
+  line('單號:#042');
+  line('雞排 x1                      90');
+  line('  切/小辣');
+  raw(0x1b, 0x45, 0x01);
+  line('合計                        90');
+  raw(0x1b, 0x45, 0x00);
+  line('--------------------------------');
+  raw(0x1b, 0x61, 0x01);
+  line('謝謝光臨');
+  raw(0x1b, 0x64, 0x04);       // 走紙 4 行
+  raw(0x1d, 0x56, 0x42, 0x00); // GS V 66 0 切紙(無切刀機種會忽略)
+  return new Uint8Array(b);
+}
+
+// ---------- 分段寫入(BLE 單次寫入有長度上限)----------
+async function writeChunked(char, data) {
+  const CHUNK = 100;
+  const useNoResp = char.properties.writeWithoutResponse;
+  for (let i = 0; i < data.length; i += CHUNK) {
+    const chunk = data.slice(i, i + CHUNK);
+    if (useNoResp) {
+      await char.writeValueWithoutResponse(chunk);
+      await new Promise(r => setTimeout(r, 30)); // 給印表機緩衝時間
+    } else {
+      await char.writeValue(chunk);
+    }
+  }
+}
+
+$('btnPrint').addEventListener('click', async () => {
+  try {
+    const idx = parseInt($('charSelect').value, 10);
+    const target = writableChars[idx];
+    if (!target) { setStatus('請先掃描並選擇寫入目標', 'err'); return; }
+    if (!device.gatt.connected) { setStatus('重新連線中…'); await device.gatt.connect(); }
+    setStatus('列印中…');
+    const data = buildTestReceipt($('encSelect').value);
+    await writeChunked(target.char, data);
+    setStatus('✅ 資料已送出。請確認:1) 有出紙 2) 中文正確 3) 店名有粗體放大 4) 是否切紙', 'ok');
+  } catch (e) {
+    setStatus('❌ 列印失敗:' + e.message, 'err');
+  }
+});
+</script>
+</body>
+</html>
